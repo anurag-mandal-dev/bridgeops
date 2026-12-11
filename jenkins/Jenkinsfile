@@ -109,8 +109,9 @@ pipeline {
 
     stage('Test') {
       steps {
-        dir(env.APP_SOURCE_DIR) {
-          script {
+        script {
+          dir(env.APP_SOURCE_DIR) {
+
             if (params.DEPLOYMENT_TARGET == 'aws_lambda') {
               if (!fileExists('tests')) {
                 error('The Lambda source must provide a tests/ directory.')
@@ -123,8 +124,8 @@ pipeline {
             } else if (!fileExists('tests')) {
               error('The checked-out application must provide a tests/ directory.')
             }
+                    sh 'python3 -m pytest tests'
           }
-          sh 'python3 -m pytest tests'
         }
       }
     }
