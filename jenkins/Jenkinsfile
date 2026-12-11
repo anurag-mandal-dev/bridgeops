@@ -1,0 +1,258 @@
+def sendDeploymentEvent(String status) {
+  def targetResults = env.DEPLOYMENT_RESULTS
+    ? new groovy.json.JsonSlurperClassic().parseText(env.DEPLOYMENT_RESULTS)
+    : [pipeline: status, endpoint: env.DEPLOYMENT_ENDPOINT ?: null]
+  def event = [
+    status: status,
+    jenkins_build_number: env.BUILD_NUMBER.toInteger(),
+    jenkins_build_url: env.BUILD_URL,
+    image_tag: "deployment-${params.DEPLOYMENT_ID}",
+    target_result: targetResults
+  ]
+  if (status == 'failed') {
+    event.error_message = 'Pipeline failed; inspect the Jenkins build log.'
+  }
+  writeFile file: '.bridgeops-event.json', text: groovy.json.JsonOutput.toJson(event)
+  withCredentials([string(credentialsId: 'bridgeops-callback-token', variable: 'BRIDGEOPS_CALLBACK_TOKEN')]) {
+    sh '''
+      set +x
+      curl --fail --silent --show-error --max-time 10 \
+        --header "X-BridgeOps-Callback-Token: $BRIDGEOPS_CALLBACK_TOKEN" \
+        --header "Content-Type: application/json" \
+        --data-binary @.bridgeops-event.json \
+        "$BACKEND_CALLBACK_URL/api/internal/deployments/$DEPLOYMENT_ID/events"
+    '''
+  }
+}
+
+pipeline {
+  agent any
+
+  parameters {
+    string(name: 'DEPLOYMENT_ID', defaultValue: '', description: 'BridgeOps deployment UUID')
+    string(name: 'REPOSITORY_URL', defaultValue: '', description: 'Allowlisted HTTPS Git repository')
+    string(name: 'BRANCH', defaultValue: 'main', description: 'Repository branch')
+    choice(name: 'DEPLOYMENT_MODE', choices: ['public', 'private', 'hybrid', 'lambda'], description: 'Requested deployment mode')
+    choice(name: 'DEPLOYMENT_TARGET', choices: ['aws_ec2', 'virtualbox', 'both', 'aws_lambda'], description: 'Resolved target')
+    string(name: 'IMAGE_TAG', defaultValue: '', description: 'Unique image tag assigned by BridgeOps')
+  }
+
+  environment {
+    APP_SOURCE_DIR = ''
+  }
+
+  stages {
+    stage('Validate and checkout') {
+      steps {
+        script {
+          if (!(params.DEPLOYMENT_ID ==~ /[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89aAbB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}/)) {
+            error('DEPLOYMENT_ID must be a UUID.')
+          }
+          if (!(params.IMAGE_TAG ==~ /[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}/)) {
+            error('IMAGE_TAG contains unsupported characters.')
+          }
+          if (!(params.BRANCH ==~ /[A-Za-z0-9][A-Za-z0-9._\/-]{0,254}/) ||
+              params.BRANCH.contains('..') || params.BRANCH.contains('//') ||
+              params.BRANCH.endsWith('/') || params.BRANCH.endsWith('.')) {
+            error('BRANCH contains unsupported characters.')
+          }
+          def expectedTarget = [
+            public: 'aws_ec2',
+            private: 'virtualbox',
+            hybrid: 'both',
+            lambda: 'aws_lambda'
+          ][params.DEPLOYMENT_MODE]
+          if (params.DEPLOYMENT_TARGET != expectedTarget) {
+            error('DEPLOYMENT_MODE and DEPLOYMENT_TARGET do not match.')
+          }
+          if (!params.REPOSITORY_URL.startsWith('https://') ||
+              params.REPOSITORY_URL.contains('@') ||
+              params.REPOSITORY_URL.contains('?') ||
+              params.REPOSITORY_URL.contains('#')) {
+            error('Only credential-free HTTPS repository URLs are accepted.')
+          }
+          def canonical = { value ->
+            value.trim().replaceAll(/\.git\/?$/, '').replaceAll(/\/+$/, '')
+          }
+          def allowedRepositories = (env.GIT_REPOSITORY_ALLOWLIST ?: '')
+            .split(',')
+            .collect { canonical(it) }
+            .findAll { it }
+          if (allowedRepositories.isEmpty() || !allowedRepositories.contains(canonical(params.REPOSITORY_URL))) {
+            error('Repository URL is not in the Jenkins allowlist.')
+          }
+        }
+        dir('source') {
+          checkout([
+            $class: 'GitSCM',
+            branches: [[name: "*/${params.BRANCH}"]],
+            userRemoteConfigs: [[url: params.REPOSITORY_URL]]
+          ])
+        }
+        script {
+          if (params.DEPLOYMENT_TARGET == 'aws_lambda' && fileExists('source/sample-lambda/lambda_function.py')) {
+            env.APP_SOURCE_DIR = 'source/sample-lambda'
+          } else if (params.DEPLOYMENT_TARGET == 'aws_lambda' && fileExists('source/lambda_function.py')) {
+            env.APP_SOURCE_DIR = 'source'
+          } else if (params.DEPLOYMENT_TARGET != 'aws_lambda' && fileExists('source/sample-app/Dockerfile')) {
+            env.APP_SOURCE_DIR = 'source/sample-app'
+          } else if (params.DEPLOYMENT_TARGET != 'aws_lambda' && fileExists('source/Dockerfile')) {
+            env.APP_SOURCE_DIR = 'source'
+          } else if (params.DEPLOYMENT_TARGET == 'aws_lambda') {
+            error('The allowlisted repository must contain lambda_function.py at its root or in sample-lambda/.')
+          } else {
+            error('The allowlisted repository must contain a Dockerfile at its root or in sample-app/.')
+          }
+        }
+      }
+    }
+
+    stage('Test') {
+      steps {
+        dir(env.APP_SOURCE_DIR) {
+          script {
+            if (params.DEPLOYMENT_TARGET == 'aws_lambda') {
+              if (!fileExists('tests')) {
+                error('The Lambda source must provide a tests/ directory.')
+              }
+            } else if (fileExists('requirements-dev.txt')) {
+              sh 'python3 -m pip install --disable-pip-version-check -r requirements-dev.txt'
+              if (!fileExists('tests')) {
+                error('The checked-out application must provide a tests/ directory.')
+              }
+            } else if (!fileExists('tests')) {
+              error('The checked-out application must provide a tests/ directory.')
+            }
+          }
+          sh 'python3 -m pytest tests'
+        }
+      }
+    }
+
+    stage('Build Docker image') {
+      when {
+        expression { params.DEPLOYMENT_TARGET != 'aws_lambda' }
+      }
+      steps {
+        sh 'docker build --tag "bridgeops-sample:${IMAGE_TAG}" "$APP_SOURCE_DIR"'
+      }
+    }
+
+    stage('Deploy') {
+      steps {
+        script {
+          def deploymentTargets
+          if (params.DEPLOYMENT_TARGET == 'aws_ec2') {
+            deploymentTargets = ['aws_ec2']
+          } else if (params.DEPLOYMENT_TARGET == 'virtualbox') {
+            deploymentTargets = ['virtualbox']
+          } else if (params.DEPLOYMENT_TARGET == 'both') {
+            deploymentTargets = ['aws_ec2', 'virtualbox']
+          } else if (params.DEPLOYMENT_TARGET == 'aws_lambda') {
+            deploymentTargets = ['aws_lambda']
+          } else {
+            error("Target ${params.DEPLOYMENT_TARGET} is not implemented in the current pipeline.")
+          }
+
+          def targetResults = [:]
+          for (targetName in deploymentTargets) {
+            try {
+              if (targetName == 'aws_lambda') {
+                def functionName = env.AWS_LAMBDA_FUNCTION_NAME ?: ''
+                def region = env.AWS_REGION ?: ''
+                def credentialId = env.AWS_LAMBDA_CREDENTIAL_ID ?: ''
+                if (!functionName || !region || !credentialId) {
+                  error('AWS Lambda function name, region, and Jenkins credential ID must be configured.')
+                }
+                withCredentials([usernamePassword(
+                  credentialsId: credentialId,
+                  usernameVariable: 'AWS_ACCESS_KEY_ID',
+                  passwordVariable: 'AWS_SECRET_ACCESS_KEY'
+                )]) {
+                  withEnv([
+                    "AWS_LAMBDA_FUNCTION_NAME=${functionName}",
+                    "AWS_REGION=${region}"
+                  ]) {
+                    sh 'bash jenkins/deploy_lambda.sh "$APP_SOURCE_DIR"'
+                  }
+                }
+                targetResults[targetName] = [
+                  status: 'success',
+                  function_name: functionName,
+                  last_update_status: 'Successful',
+                  invocation_instructions: "aws lambda invoke --function-name ${functionName} --cli-binary-format raw-in-base64-out --payload '{}' response.json --region ${region}"
+                ]
+                env.DEPLOYMENT_RESULTS = groovy.json.JsonOutput.toJson(targetResults)
+                continue
+              }
+
+              def host
+              def user
+              def port
+              def credentialId
+              def healthHost
+              if (targetName == 'aws_ec2') {
+                host = env.AWS_EC2_HOST ?: ''
+                user = env.AWS_EC2_SSH_USER ?: ''
+                port = env.AWS_EC2_APP_PORT ?: '80'
+                credentialId = env.AWS_EC2_SSH_CREDENTIAL_ID ?: ''
+                healthHost = env.AWS_EC2_HEALTH_HOST ?: host
+              } else {
+                host = env.PRIVATE_VM_HOST ?: ''
+                user = env.PRIVATE_VM_SSH_USER ?: ''
+                port = env.PRIVATE_VM_APP_PORT ?: '8000'
+                credentialId = env.PRIVATE_VM_SSH_CREDENTIAL_ID ?: ''
+                healthHost = env.PRIVATE_VM_HEALTH_HOST ?: host
+              }
+              if (!host || !user || !credentialId || !healthHost) {
+                error("${targetName} host, SSH user, health host, and Jenkins SSH credential ID must be configured.")
+              }
+              withEnv([
+                "DEPLOY_HOST=${host}",
+                "DEPLOY_USER=${user}",
+                "DEPLOY_PORT=${port}",
+                "DEPLOY_HEALTH_HOST=${healthHost}",
+                "DEPLOY_ENV=${params.DEPLOYMENT_MODE}"
+              ]) {
+                sshagent(credentials: [credentialId]) {
+                  sh 'bash jenkins/deploy_docker_target.sh'
+                }
+              }
+              targetResults[targetName] = [status: 'success', endpoint: "http://${healthHost}:${port}"]
+            } catch (org.jenkinsci.plugins.workflow.steps.FlowInterruptedException interrupted) {
+              throw interrupted
+            } catch (Exception deploymentError) {
+              targetResults[targetName] = [status: 'failed', error: 'Deployment or health check failed']
+            }
+            env.DEPLOYMENT_RESULTS = groovy.json.JsonOutput.toJson(targetResults)
+          }
+          env.DEPLOYMENT_ENDPOINT = targetResults.collect { target, result ->
+            result.endpoint ? "${target}: ${result.endpoint}" : "${target}: ${result.status}"
+          }.join(', ')
+          if (targetResults.values().any { result -> result.status != 'success' }) {
+            error('One or more deployment targets failed. Review the per-target results in the deployment details.')
+          }
+        }
+      }
+    }
+  }
+
+  post {
+    success {
+      script { sendDeploymentEvent('success') }
+    }
+    failure {
+      script { sendDeploymentEvent('failed') }
+    }
+    aborted {
+      script { sendDeploymentEvent('cancelled') }
+    }
+    always {
+      script {
+        if (fileExists('.bridgeops-event.json')) {
+          sh 'rm -f .bridgeops-event.json'
+        }
+      }
+    }
+  }
+}
