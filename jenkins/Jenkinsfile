@@ -110,15 +110,17 @@ pipeline {
             if (!fileExists("${appDir}/tests")) {
               error('The Lambda source must provide a tests/ directory.')
             }
+            sh "python3 -m venv .venv && .venv/bin/python -m pip install --disable-pip-version-check pytest && .venv/bin/python -m pytest \"${appDir}/tests\""
           } else if (fileExists("${appDir}/requirements-dev.txt")) {
-            sh "python3 -m pip install --disable-pip-version-check -r \"${appDir}/requirements-dev.txt\""
             if (!fileExists("${appDir}/tests")) {
               error('The checked-out application must provide a tests/ directory.')
             }
+            sh "python3 -m venv .venv && .venv/bin/python -m pip install --disable-pip-version-check -r \"${appDir}/requirements-dev.txt\" && .venv/bin/python -m pytest \"${appDir}/tests\""
           } else if (!fileExists("${appDir}/tests")) {
             error('The checked-out application must provide a tests/ directory.')
+          } else {
+            sh "python3 -m venv .venv && .venv/bin/python -m pip install --disable-pip-version-check pytest && .venv/bin/python -m pytest \"${appDir}/tests\""
           }
-          sh "python3 -m pytest \"${appDir}/tests\""
         }
       }
     }
