@@ -36,10 +36,6 @@ pipeline {
     choice(name: 'DEPLOYMENT_TARGET', choices: ['aws_ec2', 'virtualbox', 'both', 'aws_lambda'], description: 'Resolved target')
     string(name: 'IMAGE_TAG', defaultValue: '', description: 'Unique image tag assigned by BridgeOps')
   }
-
-  environment {
-  }
-
   stages {
     stage('Validate and checkout') {
       steps {
