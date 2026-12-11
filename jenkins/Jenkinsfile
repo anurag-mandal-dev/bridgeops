@@ -38,7 +38,6 @@ pipeline {
   }
 
   environment {
-    APP_SOURCE_DIR = ''
   }
 
   stages {
@@ -110,22 +109,20 @@ pipeline {
     stage('Test') {
       steps {
         script {
-          dir(env.APP_SOURCE_DIR) {
-
-            if (params.DEPLOYMENT_TARGET == 'aws_lambda') {
-              if (!fileExists('tests')) {
-                error('The Lambda source must provide a tests/ directory.')
-              }
-            } else if (fileExists('requirements-dev.txt')) {
-              sh 'python3 -m pip install --disable-pip-version-check -r requirements-dev.txt'
-              if (!fileExists('tests')) {
-                error('The checked-out application must provide a tests/ directory.')
-              }
-            } else if (!fileExists('tests')) {
+          def appDir = env.APP_SOURCE_DIR ?: (params.DEPLOYMENT_TARGET == 'aws_lambda' ? 'source/sample-lambda' : 'source/sample-app')
+          if (params.DEPLOYMENT_TARGET == 'aws_lambda') {
+            if (!fileExists("${appDir}/tests")) {
+              error('The Lambda source must provide a tests/ directory.')
+            }
+          } else if (fileExists("${appDir}/requirements-dev.txt")) {
+            sh "python3 -m pip install --disable-pip-version-check -r \"${appDir}/requirements-dev.txt\""
+            if (!fileExists("${appDir}/tests")) {
               error('The checked-out application must provide a tests/ directory.')
             }
-                    sh 'python3 -m pytest tests'
+          } else if (!fileExists("${appDir}/tests")) {
+            error('The checked-out application must provide a tests/ directory.')
           }
+          sh "python3 -m pytest \"${appDir}/tests\""
         }
       }
     }
