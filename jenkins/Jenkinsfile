@@ -133,7 +133,6 @@ pipeline {
         sh 'docker build --tag "bridgeops-sample:${IMAGE_TAG}" "$APP_SOURCE_DIR"'
       }
     }
-
     stage('Deploy') {
       steps {
         script {
@@ -206,15 +205,18 @@ pipeline {
               if (!host || !user || !credentialId || !healthHost) {
                 error("${targetName} host, SSH user, health host, and Jenkins SSH credential ID must be configured.")
               }
-              withEnv([
-                "DEPLOY_HOST=${host}",
-                "DEPLOY_USER=${user}",
-                "DEPLOY_PORT=${port}",
-                "DEPLOY_SSH_PORT=${sshPort}",
-                "DEPLOY_HEALTH_HOST=${healthHost}",
-                "DEPLOY_ENV=${params.DEPLOYMENT_MODE}"
-              ]) {
-                sshagent(credentials: [credentialId]) {
+              withCredentials([sshUserPrivateKey(
+                credentialsId: credentialId,
+                keyFileVariable: 'DEPLOY_SSH_KEY'
+              )]) {
+                withEnv([
+                  "DEPLOY_HOST=${host}",
+                  "DEPLOY_USER=${user}",
+                  "DEPLOY_PORT=${port}",
+                  "DEPLOY_SSH_PORT=${sshPort}",
+                  "DEPLOY_HEALTH_HOST=${healthHost}",
+                  "DEPLOY_ENV=${params.DEPLOYMENT_MODE}"
+                ]) {
                   sh 'bash jenkins/deploy_docker_target.sh'
                 }
               }

@@ -5,6 +5,7 @@ set -euo pipefail
 : "${DEPLOY_USER:?DEPLOY_USER must be set by Jenkins}"
 : "${IMAGE_TAG:?IMAGE_TAG must be set by BridgeOps}"
 : "${DEPLOY_ENV:?DEPLOY_ENV must be set by Jenkins}"
+: "${DEPLOY_SSH_KEY:?DEPLOY_SSH_KEY must be set by Jenkins}"
 : "${DEPLOY_PORT:=80}"
 : "${DEPLOY_SSH_PORT:=22}"
 
@@ -41,12 +42,19 @@ remote_script="/tmp/bridgeops-deploy-${IMAGE_TAG}.sh"
 temporary_directory="$(mktemp -d)"
 trap 'rm -rf "$temporary_directory"' EXIT
 
+ssh_opts=(
+  -i "$DEPLOY_SSH_KEY"
+  -o BatchMode=yes
+  -o StrictHostKeyChecking=accept-new
+  -o UserKnownHostsFile=/dev/null
+)
+
 docker save "$image" | gzip > "${temporary_directory}/${archive_name}"
-scp -P "$DEPLOY_SSH_PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes \
+scp -P "$DEPLOY_SSH_PORT" "${ssh_opts[@]}" \
   "${temporary_directory}/${archive_name}" "${target}:${remote_archive}"
-scp -P "$DEPLOY_SSH_PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes \
+scp -P "$DEPLOY_SSH_PORT" "${ssh_opts[@]}" \
   jenkins/remote_deploy.sh "${target}:${remote_script}"
-ssh -p "$DEPLOY_SSH_PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 \
+ssh -p "$DEPLOY_SSH_PORT" "${ssh_opts[@]}" -o ConnectTimeout=10 \
   "$target" "bash '${remote_script}' '${remote_archive}' '${IMAGE_TAG}' '${DEPLOY_PORT}' '${DEPLOY_ENV}'"
 
 health_host="${DEPLOY_HEALTH_HOST:-$DEPLOY_HOST}"
