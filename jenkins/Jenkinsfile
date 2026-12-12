@@ -1,18 +1,19 @@
 def sendDeploymentEvent(String status) {
-  def targetResults = env.DEPLOYMENT_RESULTS
-    ? new groovy.json.JsonSlurperClassic().parseText(env.DEPLOYMENT_RESULTS)
-    : [pipeline: status, endpoint: env.DEPLOYMENT_ENDPOINT ?: null]
-  def event = [
+  def targetResultsJson = env.DEPLOYMENT_RESULTS ?: groovy.json.JsonOutput.toJson([
+    pipeline: status,
+    endpoint: env.DEPLOYMENT_ENDPOINT ?: null
+  ])
+  def baseEventJson = groovy.json.JsonOutput.toJson([
     status: status,
     jenkins_build_number: env.BUILD_NUMBER.toInteger(),
     jenkins_build_url: env.BUILD_URL,
-    image_tag: "deployment-${params.DEPLOYMENT_ID}",
-    target_result: targetResults
-  ]
-  if (status == 'failed') {
-    event.error_message = 'Pipeline failed; inspect the Jenkins build log.'
-  }
-  writeFile file: '.bridgeops-event.json', text: groovy.json.JsonOutput.toJson(event)
+    image_tag: "deployment-${params.DEPLOYMENT_ID}"
+  ])
+  def errorField = (status == 'failed')
+    ? ',"error_message":"Pipeline failed; inspect the Jenkins build log."'
+    : ''
+  def eventPayload = baseEventJson[0..-2] + ',"target_result":' + targetResultsJson + errorField + '}'
+  writeFile file: '.bridgeops-event.json', text: eventPayload
   withCredentials([string(credentialsId: 'bridgeops-callback-token', variable: 'BRIDGEOPS_CALLBACK_TOKEN')]) {
     sh '''
       set +x
