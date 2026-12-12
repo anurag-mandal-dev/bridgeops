@@ -6,6 +6,7 @@ set -euo pipefail
 : "${IMAGE_TAG:?IMAGE_TAG must be set by BridgeOps}"
 : "${DEPLOY_ENV:?DEPLOY_ENV must be set by Jenkins}"
 : "${DEPLOY_PORT:=80}"
+: "${DEPLOY_SSH_PORT:=22}"
 
 if [[ ! "$DEPLOY_HOST" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]]; then
   echo "DEPLOY_HOST contains unsupported characters." >&2
@@ -27,6 +28,10 @@ if [[ ! "$DEPLOY_PORT" =~ ^[0-9]{1,5}$ ]] || (( DEPLOY_PORT < 1 || DEPLOY_PORT >
   echo "DEPLOY_PORT must be between 1 and 65535." >&2
   exit 2
 fi
+if [[ ! "$DEPLOY_SSH_PORT" =~ ^[0-9]{1,5}$ ]] || (( DEPLOY_SSH_PORT < 1 || DEPLOY_SSH_PORT > 65535 )); then
+  echo "DEPLOY_SSH_PORT must be between 1 and 65535." >&2
+  exit 2
+fi
 
 target="${DEPLOY_USER}@${DEPLOY_HOST}"
 image="bridgeops-sample:${IMAGE_TAG}"
@@ -37,11 +42,11 @@ temporary_directory="$(mktemp -d)"
 trap 'rm -rf "$temporary_directory"' EXIT
 
 docker save "$image" | gzip > "${temporary_directory}/${archive_name}"
-scp -o BatchMode=yes -o StrictHostKeyChecking=yes \
+scp -P "$DEPLOY_SSH_PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes \
   "${temporary_directory}/${archive_name}" "${target}:${remote_archive}"
-scp -o BatchMode=yes -o StrictHostKeyChecking=yes \
+scp -P "$DEPLOY_SSH_PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes \
   jenkins/remote_deploy.sh "${target}:${remote_script}"
-ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 \
+ssh -p "$DEPLOY_SSH_PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 \
   "$target" "bash '${remote_script}' '${remote_archive}' '${IMAGE_TAG}' '${DEPLOY_PORT}' '${DEPLOY_ENV}'"
 
 health_host="${DEPLOY_HEALTH_HOST:-$DEPLOY_HOST}"
